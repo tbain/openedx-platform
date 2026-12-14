@@ -802,8 +802,6 @@ COURSE_BLOCKS_API_EXTRA_FIELDS = []
 #     e.g. ``'my_package.blocks.MyXBlock.my_callback_handler'``. Paths that cannot be imported are skipped.
 XBLOCK_NOAUTH_HANDLER_ALLOWLIST = [
     # LTI 1.1 tools posting grades back; these verify the OAuth1 body signature.
-    'xmodule.lti_block._BuiltInLTIBlock.grade_handler',
-    'xmodule.lti_2_util.LTI20BlockMixin.lti_2_0_result_rest_handler',
     'xblock_lti.block.LTIBlock.grade_handler',
     'xblock_lti.lti_2_util.LTI20BlockMixin.lti_2_0_result_rest_handler',
     'lti_consumer.lti_xblock.LtiConsumerXBlock.outcome_service_handler',
@@ -2815,6 +2813,16 @@ COURSES_API_CACHE_TIMEOUT = 3600  # Value is in seconds
 ############## Settings for Completion API #########################
 
 COMPLETION_BY_VIEWING_DELAY_MS = 5000
+
+############## Settings for openedx-core's learner routes ##############
+
+# .. setting_name: OPENEDX_LEARNING_LEARNER_RESOLVER
+# .. setting_default: 'lms.djangoapps.course_home_api.utils.resolve_course_learner'
+# .. setting_description: Dotted path of the callable that every openedx-core learner route naming a
+#   learner, such as the learner competency statuses view, uses to pick the learner whose data a
+#   request may read. The contract is openedx-core ADR 0008, in
+#   docs/openedx_learning/decisions/0008-learner-resolver.rst of openedx-core.
+OPENEDX_LEARNING_LEARNER_RESOLVER = 'lms.djangoapps.course_home_api.utils.resolve_course_learner'
 
 ############### Settings for Django Rate limit #####################
 
