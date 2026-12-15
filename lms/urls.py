@@ -1059,6 +1059,11 @@ urlpatterns += [
     path('api/course_home/v1/', include(('lms.djangoapps.course_home_api.urls', 'course-home-v1'))),
 ]
 
+# CBE learner API urls
+urlpatterns += [
+    path('api/cbe_learner/', include(('lms.djangoapps.cbe_learner.urls', 'cbe-learner'))),
+]
+
 # User Tour API urls
 urlpatterns += [
     path('api/user_tours/', include('lms.djangoapps.user_tours.urls')),
