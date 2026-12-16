@@ -8,8 +8,10 @@ in ``recommendation``.
 
 Everything is read for the ``learner`` that is passed in, never for the user who made the request.
 """
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from operator import attrgetter
 
 from completion.exceptions import UnavailableCompletionData
@@ -22,6 +24,7 @@ from openedx_learning.api import RemainingCriterion, get_remaining_course_criter
 from xblock.scorable import ShowCorrectness
 
 from lms.djangoapps.cbe_learner import recommendation
+from lms.djangoapps.cbe_learner.recommendation import NextActionReason
 from lms.djangoapps.course_home_api.progress.api import SubsectionSubmissionState, get_subsection_submission_states
 from lms.djangoapps.courseware.access import has_access
 from openedx.core.djangoapps.content.block_structure.api import get_block_structure_manager
@@ -36,12 +39,6 @@ from openedx.features.course_experience.url_helpers import make_learning_mfe_cou
 from xmodule.modulestore.django import modulestore
 
 User = get_user_model()
-
-# The reasons for a result with no recommendation. The reasons for a result with one are in ``recommendation``.
-NO_CRITERIA_IN_COURSE = "no_criteria_in_course"
-ALL_DEMONSTRATED = "all_demonstrated"
-NOTHING_OPENABLE = "nothing_openable"
-NOTHING_ACTIONABLE = "nothing_actionable"
 
 SUBSECTIONS_CHECKED_ATTRIBUTE = "cbe_next_action_subsections_checked"
 
@@ -67,14 +64,14 @@ class NextActionResult:
     What to tell a learner to do next in a course.
 
     ``next_action`` is the recommendation, or ``None`` when there is none. ``reason`` says why the learner has
-    this recommendation, or why they have none; it is one of the constants of this module or of ``recommendation``.
+    this recommendation, or why they have none; it is a ``NextActionReason``.
     ``resume_url`` is an absolute link to carry on with the course, in the LMS or in the Learning MFE. It is set
-    exactly when there is no recommendation, except for ``NO_CRITERIA_IN_COURSE``, where the course is not
-    competency-based for the learner and the link is ``None``.
+    exactly when there is no recommendation, except for ``NextActionReason.NO_CRITERIA_IN_COURSE``, where the
+    course is not competency-based for the learner and the link is ``None``.
     """
 
     next_action: NextAction | None
-    reason: str
+    reason: NextActionReason
     resume_url: str | None
 
 
@@ -90,18 +87,22 @@ def get_next_action(course_key: CourseKey, learner: User, *, request) -> NextAct
     :param learner: the learner to recommend for.
     :param request: used only to make the resume link absolute with ``request.build_absolute_uri``.
     :return: a ``NextActionResult``. When there is no recommendation, its ``reason`` is one of
-        ``NO_CRITERIA_IN_COURSE``, ``ALL_DEMONSTRATED``, ``NOTHING_OPENABLE`` or ``NOTHING_ACTIONABLE``.
+        ``NextActionReason.NO_CRITERIA_IN_COURSE``, ``ALL_DEMONSTRATED``, ``NOTHING_OPENABLE`` or
+        ``NOTHING_ACTIONABLE``.
     """
     now = datetime.now(UTC)
 
     # Step 1: the criteria the learner has still to demonstrate.
     remaining_course_criteria = get_remaining_course_criteria(user_id=learner.id, course_key=course_key)
     if not remaining_course_criteria.has_criteria:
-        return NextActionResult(next_action=None, reason=NO_CRITERIA_IN_COURSE, resume_url=None)
+        return NextActionResult(next_action=None, reason=NextActionReason.NO_CRITERIA_IN_COURSE, resume_url=None)
     if not remaining_course_criteria.criteria:
-        # The outline is read here only to build the resume link; no later step runs on this path.
-        outline_details = _read_outline_details(course_key, learner, now)
-        return _build_result_without_recommendation(ALL_DEMONSTRATED, course_key, learner, request, outline_details)
+        # No later step runs on this path. The resume link needs the outline only when the learner has no completion
+        # data, so it is read only then.
+        read_outline_details_when_needed = partial(_read_outline_details, course_key, learner, now)
+        return _build_result_without_recommendation(
+            NextActionReason.ALL_DEMONSTRATED, course_key, learner, request, read_outline_details_when_needed,
+        )
 
     # Step 2: the remaining criteria of each subsection.
     remaining_criteria_by_subsection = _group_criteria_by_subsection(remaining_course_criteria.criteria)
@@ -109,9 +110,15 @@ def get_next_action(course_key: CourseKey, learner: User, *, request) -> NextAct
     # Step 3: read the learner's outline, then keep the subsections that hold remaining criteria and that the
     # learner can open.
     outline_details = _read_outline_details(course_key, learner, now)
+
+    def read_outline_details_already_read():
+        return outline_details
+
     openable_subsection_keys = _find_openable_subsections(remaining_criteria_by_subsection, outline_details)
     if not openable_subsection_keys:
-        return _build_result_without_recommendation(NOTHING_OPENABLE, course_key, learner, request, outline_details)
+        return _build_result_without_recommendation(
+            NextActionReason.NOTHING_OPENABLE, course_key, learner, request, read_outline_details_already_read,
+        )
 
     # Step 4: keep the gradeable subsections that are not past due.
     learner_due_dates = _find_learner_due_dates(openable_subsection_keys, outline_details)
@@ -124,7 +131,9 @@ def get_next_action(course_key: CourseKey, learner: User, *, request) -> NextAct
     # Step 5: put what is left in course outline order.
     subsection_keys_in_outline_order = _sort_subsections_into_outline_order(subsection_keys_to_check, outline_details)
     if not subsection_keys_in_outline_order:
-        return _build_result_without_recommendation(NOTHING_ACTIONABLE, course_key, learner, request, outline_details)
+        return _build_result_without_recommendation(
+            NextActionReason.NOTHING_ACTIONABLE, course_key, learner, request, read_outline_details_already_read,
+        )
 
     # Step 6: ask what the learner can still do in each subsection, then build the candidates.
     submission_states = get_subsection_submission_states(
@@ -148,7 +157,9 @@ def get_next_action(course_key: CourseKey, learner: User, *, request) -> NextAct
     # Step 8: choose among the candidates.
     chosen_candidate_and_reason = recommendation.choose_candidate(candidates)
     if chosen_candidate_and_reason is None:
-        return _build_result_without_recommendation(NOTHING_ACTIONABLE, course_key, learner, request, outline_details)
+        return _build_result_without_recommendation(
+            NextActionReason.NOTHING_ACTIONABLE, course_key, learner, request, read_outline_details_already_read,
+        )
     chosen_candidate, reason = chosen_candidate_and_reason
     recommended_subsection_key = chosen_candidate.subsection_key
     criteria_of_recommended_subsection = remaining_criteria_by_subsection[recommended_subsection_key]
@@ -178,6 +189,8 @@ def _group_criteria_by_subsection(criteria: list[RemainingCriterion]) -> dict[Us
     """
     remaining_criteria_by_subsection = {}
     for criterion in criteria:
+        # openedx-core's ``associate_competency_criterion`` validates that ``object_id`` is a usage key, so it is
+        # parsed here without a guard.
         subsection_key = UsageKey.from_string(criterion.object_id)
         remaining_criteria_by_subsection.setdefault(subsection_key, []).append(criterion)
     return remaining_criteria_by_subsection
@@ -226,6 +239,9 @@ def _read_course_grace_period(course_key: CourseKey) -> timedelta | None:
     """
     Return the course's grace period after a due date, or ``None`` when the course has none.
     """
+    # This is the course-level grace period, as the ticket specifies. The submission-state check from #855 reads
+    # each subsection's inherited value, so this pre-filter ignores a longer grace period set on one subsection in
+    # OLX.
     course = modulestore().get_course(course_key, depth=0)
     return course.graceperiod
 
@@ -282,13 +298,10 @@ def _is_score_hidden(
     """
     Return whether the learner cannot see the score of their earlier attempt in a subsection.
     """
-    # Checked separately from ``correctness_available``: the ticket names this setting as hiding the individual
-    # score, though the score still counts toward the grade.
-    is_never_but_include_grade = show_correctness == ShowCorrectness.NEVER_BUT_INCLUDE_GRADE
     correctness_is_available = ShowCorrectness.correctness_available(
         show_correctness, learner_due_date, learner_has_staff_access,
     )
-    return is_never_but_include_grade or not correctness_is_available
+    return not correctness_is_available
 
 
 def _find_subsections_with_hidden_score(
@@ -400,17 +413,27 @@ def _build_next_action(
 
 
 def _build_result_without_recommendation(
-    reason: str, course_key: CourseKey, learner: User, request, outline_details: UserCourseOutlineDetailsData | None,
+    reason: NextActionReason,
+    course_key: CourseKey,
+    learner: User,
+    request,
+    read_outline_details: Callable[[], UserCourseOutlineDetailsData | None],
 ) -> NextActionResult:
     """
     Build a result that recommends nothing, with a link for the learner to carry on with the course.
+
+    ``read_outline_details`` returns the learner's outline details, or ``None`` when the course run has no published
+    outline. It is called only if the resume link needs the outline.
     """
-    resume_url = _build_resume_url(course_key, learner, request, outline_details)
+    resume_url = _build_resume_url(course_key, learner, request, read_outline_details)
     return NextActionResult(next_action=None, reason=reason, resume_url=resume_url)
 
 
 def _build_resume_url(
-    course_key: CourseKey, learner: User, request, outline_details: UserCourseOutlineDetailsData | None,
+    course_key: CourseKey,
+    learner: User,
+    request,
+    read_outline_details: Callable[[], UserCourseOutlineDetailsData | None],
 ) -> str:
     """
     Return the link for the learner to carry on with the course.
@@ -419,11 +442,14 @@ def _build_resume_url(
     completion data gets the first subsection they can open, built from the learner's own outline; the course
     home builds its fallback from the requester's outline instead, so its code is not reused. When the learner
     can open no subsection, the link is to the course alone.
+
+    ``read_outline_details`` is called only for that fallback. A caller that has not read the outline yet therefore
+    reads it only for a learner without completion data.
     """
     try:
         last_completed_block_key = get_key_to_last_completed_block(learner, course_key)
     except UnavailableCompletionData:
-        first_accessible_subsection_key = _find_first_accessible_subsection(outline_details)
+        first_accessible_subsection_key = _find_first_accessible_subsection(read_outline_details())
         return make_learning_mfe_courseware_url(course_key, first_accessible_subsection_key)
     jump_to_path = reverse(
         "jump_to", kwargs={"course_id": str(course_key), "location": str(last_completed_block_key)},

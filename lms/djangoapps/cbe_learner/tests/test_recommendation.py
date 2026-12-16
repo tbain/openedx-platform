@@ -4,10 +4,8 @@ from datetime import UTC, datetime
 import pytest
 
 from lms.djangoapps.cbe_learner.recommendation import (
-    CONTINUE_AVAILABLE,
-    NOT_STARTED,
-    RETRY_AVAILABLE,
     Candidate,
+    NextActionReason,
     choose_candidate,
     classify_candidate,
 )
@@ -45,23 +43,30 @@ def _make_candidate(
 @pytest.mark.parametrize(
     ("answers", "has_status_on_remaining_criterion", "score_is_hidden", "expected"),
     [
-        pytest.param(CONTINUE, False, False, CONTINUE_AVAILABLE, id="continue"),
-        pytest.param((None, True, False, None), False, False, CONTINUE_AVAILABLE, id="continue, accepts unknown"),
+        pytest.param(CONTINUE, False, False, NextActionReason.CONTINUE_AVAILABLE, id="continue"),
+        pytest.param(
+            (None, True, False, None), False, False, NextActionReason.CONTINUE_AVAILABLE,
+            id="continue, accepts unknown",
+        ),
         pytest.param((False, True, False, False), False, False, None, id="continue, accepts no work"),
-        pytest.param(CONTINUE, True, True, CONTINUE_AVAILABLE, id="continue, score hidden"),
-        pytest.param((True, True, False, True), True, False, CONTINUE_AVAILABLE, id="continue beats retake"),
-        pytest.param(RETAKE, True, False, RETRY_AVAILABLE, id="retake"),
-        pytest.param(RETAKE, False, False, RETRY_AVAILABLE, id="retake, no status row"),
+        pytest.param(CONTINUE, True, True, NextActionReason.CONTINUE_AVAILABLE, id="continue, score hidden"),
+        pytest.param(
+            (True, True, False, True), True, False, NextActionReason.CONTINUE_AVAILABLE, id="continue beats retake",
+        ),
+        pytest.param(RETAKE, True, False, NextActionReason.RETRY_AVAILABLE, id="retake"),
+        pytest.param(RETAKE, False, False, NextActionReason.RETRY_AVAILABLE, id="retake, no status row"),
         pytest.param((None, True, True, True), True, False, None, id="retake, accepts unknown"),
         pytest.param((False, True, True, True), True, False, None, id="retake, attempts used up"),
         pytest.param(RETAKE, True, True, None, id="retake, score hidden"),
-        pytest.param(RESET_RETAKE, True, False, RETRY_AVAILABLE, id="reset retake"),
+        pytest.param(RESET_RETAKE, True, False, NextActionReason.RETRY_AVAILABLE, id="reset retake"),
         pytest.param(RESET_RETAKE, True, True, None, id="reset retake, score hidden"),
         pytest.param((None, False, False, False), True, False, None, id="reset retake, accepts unknown"),
-        pytest.param(NEW, False, False, NOT_STARTED, id="new attempt"),
-        pytest.param((None, False, False, False), False, False, NOT_STARTED, id="new attempt, accepts unknown"),
+        pytest.param(NEW, False, False, NextActionReason.NOT_STARTED, id="new attempt"),
+        pytest.param(
+            (None, False, False, False), False, False, NextActionReason.NOT_STARTED, id="new attempt, accepts unknown",
+        ),
         pytest.param((False, False, False, False), False, False, None, id="new attempt, accepts no work"),
-        pytest.param(NEW, False, True, NOT_STARTED, id="new attempt, score hidden"),
+        pytest.param(NEW, False, True, NextActionReason.NOT_STARTED, id="new attempt, score hidden"),
         pytest.param(AWAITING_GRADING, False, False, None, id="awaiting grading"),
         pytest.param((True, None, None, None), False, False, None, id="attempted unknown"),
         pytest.param((True, True, None, None), False, False, None, id="own work and scoring unknown"),
@@ -100,21 +105,22 @@ def _choose_subsection_key_and_reason(candidates):
                 _make_candidate("retake", RETAKE, due_date=EARLIER_DUE_DATE, has_status_on_remaining_criterion=True),
                 _make_candidate("continue", CONTINUE, due_date=EARLIER_DUE_DATE),
             ],
-            ("continue", CONTINUE_AVAILABLE), id="same due date: continue beats an earlier retake",
+            ("continue", NextActionReason.CONTINUE_AVAILABLE), id="same due date: continue beats an earlier retake",
         ),
         pytest.param(
             [
                 _make_candidate("new", NEW, due_date=EARLIER_DUE_DATE),
                 _make_candidate("continue", CONTINUE, due_date=EARLIER_DUE_DATE),
             ],
-            ("continue", CONTINUE_AVAILABLE), id="same due date: continue beats an earlier new attempt",
+            ("continue", NextActionReason.CONTINUE_AVAILABLE),
+            id="same due date: continue beats an earlier new attempt",
         ),
         pytest.param(
             [
                 _make_candidate("new", NEW, due_date=EARLIER_DUE_DATE),
                 _make_candidate("retake", RETAKE, due_date=EARLIER_DUE_DATE, has_status_on_remaining_criterion=True),
             ],
-            ("retake", RETRY_AVAILABLE), id="same due date: retake beats an earlier new attempt",
+            ("retake", NextActionReason.RETRY_AVAILABLE), id="same due date: retake beats an earlier new attempt",
         ),
         pytest.param(
             [
@@ -126,21 +132,22 @@ def _choose_subsection_key_and_reason(candidates):
                     has_status_on_remaining_criterion=True,
                 ),
             ],
-            ("reset_retake", RETRY_AVAILABLE), id="same due date: reset retake beats an earlier new attempt",
+            ("reset_retake", NextActionReason.RETRY_AVAILABLE),
+            id="same due date: reset retake beats an earlier new attempt",
         ),
         pytest.param(
             [
                 _make_candidate("retake", RETAKE, has_status_on_remaining_criterion=True),
                 _make_candidate("continue", CONTINUE),
             ],
-            ("continue", CONTINUE_AVAILABLE), id="no due dates: continue beats retake",
+            ("continue", NextActionReason.CONTINUE_AVAILABLE), id="no due dates: continue beats retake",
         ),
         pytest.param(
             [
                 _make_candidate("new", NEW),
                 _make_candidate("retake", RETAKE, has_status_on_remaining_criterion=True),
             ],
-            ("retake", RETRY_AVAILABLE), id="no due dates: retake beats new attempt",
+            ("retake", NextActionReason.RETRY_AVAILABLE), id="no due dates: retake beats new attempt",
         ),
         pytest.param(
             [
@@ -148,7 +155,7 @@ def _choose_subsection_key_and_reason(candidates):
                 _make_candidate("retake_undated", RETAKE, has_status_on_remaining_criterion=True),
                 _make_candidate("new_due_early", NEW, due_date=EARLIER_DUE_DATE),
             ],
-            ("new_due_early", NOT_STARTED), id="soonest due date wins whatever its kind",
+            ("new_due_early", NextActionReason.NOT_STARTED), id="soonest due date wins whatever its kind",
         ),
         pytest.param(
             [
@@ -156,7 +163,7 @@ def _choose_subsection_key_and_reason(candidates):
                 _make_candidate("retake_undated", RETAKE, has_status_on_remaining_criterion=True),
                 _make_candidate("new_due_late", NEW, due_date=LATER_DUE_DATE),
             ],
-            ("new_due_late", NOT_STARTED), id="a dated candidate beats undated ones",
+            ("new_due_late", NextActionReason.NOT_STARTED), id="a dated candidate beats undated ones",
         ),
         pytest.param(
             [
@@ -164,7 +171,7 @@ def _choose_subsection_key_and_reason(candidates):
                 _make_candidate("dated", NEW, due_date=LATER_DUE_DATE),
                 _make_candidate("second_undated", NEW),
             ],
-            ("dated", NOT_STARTED), id="only one has a due date",
+            ("dated", NextActionReason.NOT_STARTED), id="only one has a due date",
         ),
         pytest.param(
             [
@@ -172,7 +179,7 @@ def _choose_subsection_key_and_reason(candidates):
                 _make_candidate("second", NEW),
                 _make_candidate("third", NEW),
             ],
-            ("first", NOT_STARTED), id="no due dates: first in outline order",
+            ("first", NextActionReason.NOT_STARTED), id="no due dates: first in outline order",
         ),
         pytest.param(
             [
@@ -180,14 +187,14 @@ def _choose_subsection_key_and_reason(candidates):
                 _make_candidate("due_late", NEW, due_date=LATER_DUE_DATE),
                 _make_candidate("second_due_early", NEW, due_date=EARLIER_DUE_DATE),
             ],
-            ("first_due_early", NOT_STARTED), id="shared soonest due date: first in outline order",
+            ("first_due_early", NextActionReason.NOT_STARTED), id="shared soonest due date: first in outline order",
         ),
         pytest.param(
             [
                 _make_candidate("awaiting_grading_due_early", AWAITING_GRADING, due_date=EARLIER_DUE_DATE),
                 _make_candidate("new_due_late", NEW, due_date=LATER_DUE_DATE),
             ],
-            ("new_due_late", NOT_STARTED), id="a soonest date with no candidate is passed over",
+            ("new_due_late", NextActionReason.NOT_STARTED), id="a soonest date with no candidate is passed over",
         ),
         pytest.param(
             [
@@ -205,7 +212,7 @@ def _choose_subsection_key_and_reason(candidates):
                     has_status_on_remaining_criterion=True,
                 ),
             ],
-            ("retake_due_late", RETRY_AVAILABLE), id="hidden-score retake skipped for a later retake",
+            ("retake_due_late", NextActionReason.RETRY_AVAILABLE), id="hidden-score retake skipped for a later retake",
         ),
         pytest.param(
             [
@@ -218,7 +225,7 @@ def _choose_subsection_key_and_reason(candidates):
                 ),
                 _make_candidate("hidden_continue_due_late", CONTINUE, due_date=LATER_DUE_DATE, score_is_hidden=True),
             ],
-            ("hidden_continue_due_late", CONTINUE_AVAILABLE),
+            ("hidden_continue_due_late", NextActionReason.CONTINUE_AVAILABLE),
             id="hidden-score retake skipped for a later hidden-score continue",
         ),
         pytest.param(
@@ -232,7 +239,7 @@ def _choose_subsection_key_and_reason(candidates):
                 ),
                 _make_candidate("new_due_late", NEW, due_date=LATER_DUE_DATE),
             ],
-            ("new_due_late", NOT_STARTED), id="hidden-score retake skipped for a later new attempt",
+            ("new_due_late", NextActionReason.NOT_STARTED), id="hidden-score retake skipped for a later new attempt",
         ),
         pytest.param(
             [

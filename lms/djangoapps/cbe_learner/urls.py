@@ -8,12 +8,12 @@ from lms.djangoapps.cbe_learner.views import NextActionView
 
 urlpatterns = [
     re_path(
-        fr"v1/next-action/{settings.COURSE_KEY_PATTERN}/(?P<student_id>[^/]+)",
+        fr"^v1/next-action/{settings.COURSE_KEY_PATTERN}/(?P<student_id>[^/]+)$",
         NextActionView.as_view(),
         name="next-action-other-student",
     ),
     re_path(
-        fr"v1/next-action/{settings.COURSE_KEY_PATTERN}",
+        fr"^v1/next-action/{settings.COURSE_KEY_PATTERN}$",
         NextActionView.as_view(),
         name="next-action",
     ),

@@ -16,13 +16,32 @@ The algorithm, given the candidates in course outline order:
 from collections.abc import Hashable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 
-CONTINUE_AVAILABLE = "continue_available"
-RETRY_AVAILABLE = "retry_available"
-NOT_STARTED = "not_started"
+
+class NextActionReason(StrEnum):
+    """
+    Why a learner has the recommendation they have, or why they have none.
+
+    The first three are the reasons for a recommendation, and are the kinds ``classify_candidate`` gives. The
+    other four are the reasons for a result with no recommendation. The values are the strings in the API response.
+    """
+
+    CONTINUE_AVAILABLE = "continue_available"
+    RETRY_AVAILABLE = "retry_available"
+    NOT_STARTED = "not_started"
+    NO_CRITERIA_IN_COURSE = "no_criteria_in_course"
+    ALL_DEMONSTRATED = "all_demonstrated"
+    NOTHING_OPENABLE = "nothing_openable"
+    NOTHING_ACTIONABLE = "nothing_actionable"
+
 
 # The order in which kinds of candidate are preferred when they share a due date.
-_KINDS_BEST_FIRST = (CONTINUE_AVAILABLE, RETRY_AVAILABLE, NOT_STARTED)
+_KINDS_BEST_FIRST = (
+    NextActionReason.CONTINUE_AVAILABLE,
+    NextActionReason.RETRY_AVAILABLE,
+    NextActionReason.NOT_STARTED,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -86,19 +105,19 @@ def _can_be_started(candidate: Candidate) -> bool:
     )
 
 
-def classify_candidate(candidate: Candidate) -> str | None:
+def classify_candidate(candidate: Candidate) -> NextActionReason | None:
     """
     Say what kind of recommendation the candidate would be.
 
-    :return: ``CONTINUE_AVAILABLE``, ``RETRY_AVAILABLE`` or ``NOT_STARTED``, or ``None`` if the candidate should
-        not be recommended. The checks run in that order, so the first kind that fits wins.
+    :return: ``NextActionReason.CONTINUE_AVAILABLE``, ``RETRY_AVAILABLE`` or ``NOT_STARTED``, or ``None`` if the
+        candidate should not be recommended. The checks run in that order, so the first kind that fits wins.
     """
     if _can_be_continued(candidate):
-        return CONTINUE_AVAILABLE
+        return NextActionReason.CONTINUE_AVAILABLE
     if _can_be_retaken(candidate):
-        return RETRY_AVAILABLE
+        return NextActionReason.RETRY_AVAILABLE
     if _can_be_started(candidate):
-        return NOT_STARTED
+        return NextActionReason.NOT_STARTED
     return None
 
 
@@ -110,7 +129,7 @@ def _find_soonest_due_date(due_dates: Sequence[datetime | None]) -> datetime | N
     return min(actual_due_dates)
 
 
-def _classify_candidates(candidates: Sequence[Candidate]) -> list[tuple[Candidate, str]]:
+def _classify_candidates(candidates: Sequence[Candidate]) -> list[tuple[Candidate, NextActionReason]]:
     """Pair each candidate that qualifies with its kind, and leave out the candidates that do not."""
     classified_candidates = []
     for candidate in candidates:
@@ -121,8 +140,8 @@ def _classify_candidates(candidates: Sequence[Candidate]) -> list[tuple[Candidat
 
 
 def _find_candidates_with_due_date(
-    classified_candidates: Sequence[tuple[Candidate, str]], due_date: datetime | None,
-) -> list[tuple[Candidate, str]]:
+    classified_candidates: Sequence[tuple[Candidate, NextActionReason]], due_date: datetime | None,
+) -> list[tuple[Candidate, NextActionReason]]:
     """Return the candidates whose due date is ``due_date``. A ``due_date`` of ``None`` finds the ones with none."""
     candidates_with_due_date = []
     for candidate, kind in classified_candidates:
@@ -132,8 +151,8 @@ def _find_candidates_with_due_date(
 
 
 def _pick_first_candidate_of_best_kind(
-    classified_candidates: Sequence[tuple[Candidate, str]],
-) -> tuple[Candidate, str] | None:
+    classified_candidates: Sequence[tuple[Candidate, NextActionReason]],
+) -> tuple[Candidate, NextActionReason] | None:
     """Return the first subsection to continue, else the first retake, else the first new attempt."""
     for preferred_kind in _KINDS_BEST_FIRST:
         for candidate, kind in classified_candidates:
@@ -142,7 +161,7 @@ def _pick_first_candidate_of_best_kind(
     return None
 
 
-def choose_candidate(candidates: Sequence[Candidate]) -> tuple[Candidate, str] | None:
+def choose_candidate(candidates: Sequence[Candidate]) -> tuple[Candidate, NextActionReason] | None:
     """
     Choose the candidate to recommend, and the reason for recommending it.
 

@@ -4,15 +4,19 @@ Tests for the gathering that ``get_next_action`` does before the recommendation 
 The tests build a real course with a published outline, and replace the openedx-core read and the submission
 states check with mocks, so each test says what the learner has done and which criteria remain. Only
 ``GetNextActionQueryCountTests`` uses real competency criteria and the real submission states check.
+
+The prerequisite and content-group rows of acceptance criterion 9, and the content-group masquerade of criterion 18,
+rely on the same ``accessible_sequences`` mechanism that ``test_unreleased_subsection_is_skipped`` proves, and have
+no test of their own.
 """
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import ddt
 from completion.exceptions import UnavailableCompletionData
+from django.conf import settings
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
-from django.urls import reverse
 from edx_django_utils.cache import RequestCache
 from edx_when.api import set_date_for_block, set_dates_for_course
 from openedx_catalog import api as catalog_api
@@ -30,14 +34,8 @@ from xblock_problem.capa.testing.response_xml_factory import MultipleChoiceRespo
 from cms.djangoapps.contentstore.outlines import update_outline_from_modulestore
 from common.djangoapps.student.roles import CourseStaffRole
 from common.djangoapps.student.tests.factories import CourseEnrollmentFactory, UserFactory
-from lms.djangoapps.cbe_learner import recommendation
-from lms.djangoapps.cbe_learner.api import (
-    ALL_DEMONSTRATED,
-    NO_CRITERIA_IN_COURSE,
-    NOTHING_ACTIONABLE,
-    NOTHING_OPENABLE,
-    get_next_action,
-)
+from lms.djangoapps.cbe_learner.api import get_next_action
+from lms.djangoapps.cbe_learner.recommendation import NextActionReason
 from lms.djangoapps.course_home_api.progress.api import SubsectionSubmissionState
 from openedx.core.djangoapps.content.course_overviews.models import CourseOverview
 from openedx.core.djangoapps.content.learning_sequences.data import CourseOutlineData
@@ -170,6 +168,12 @@ class GetNextActionTests(NextActionTestBase):
             'get_key_to_last_completed_block', side_effect=UnavailableCompletionData(self.course.id),
         )
 
+    def make_expected_courseware_url(self, subsection_key):
+        """
+        Return the Learning MFE link to a subsection, written out from the course key and the subsection key.
+        """
+        return f'{settings.LEARNING_MICROFRONTEND_URL}/course/{self.course.id}/{subsection_key}'
+
     def patch_api(self, name, **kwargs):
         """
         Replace ``name`` in the module under test for the rest of the test, and return the mock.
@@ -238,21 +242,21 @@ class GetNextActionTests(NextActionTestBase):
 
         result = self.get_next_action_for_learner()
 
-        assert result.reason == NO_CRITERIA_IN_COURSE
+        assert result.reason == NextActionReason.NO_CRITERIA_IN_COURSE
         assert result.next_action is None
         assert result.resume_url is None
         mock_outline.assert_not_called()
         self.mock_get_subsection_submission_states.assert_not_called()
 
     def test_everything_demonstrated(self):
-        self.add_subsection('A')
+        first_accessible = self.add_subsection('A')
         self.set_remaining_criteria()
 
         result = self.get_next_action_for_learner()
 
-        assert result.reason == ALL_DEMONSTRATED
+        assert result.reason == NextActionReason.ALL_DEMONSTRATED
         assert result.next_action is None
-        assert result.resume_url
+        assert result.resume_url == self.make_expected_courseware_url(first_accessible)
         self.mock_get_subsection_submission_states.assert_not_called()
 
     def test_recommends_the_first_new_subsection_in_outline_order(self):
@@ -264,8 +268,8 @@ class GetNextActionTests(NextActionTestBase):
 
         assert result.next_action.subsection_key == first
         assert result.next_action.subsection_title == 'First'
-        assert result.next_action.subsection_url == make_learning_mfe_courseware_url(self.course.id, first)
-        assert result.reason == recommendation.NOT_STARTED
+        assert result.next_action.subsection_url == self.make_expected_courseware_url(first)
+        assert result.reason == NextActionReason.NOT_STARTED
         assert result.resume_url is None
 
     def test_lists_only_the_recommended_subsections_criteria_in_id_order(self):
@@ -292,22 +296,25 @@ class GetNextActionTests(NextActionTestBase):
 
     def test_staff_only_subsection_is_skipped(self):
         staff_only = self.add_subsection('Staff only', visible_to_staff_only=True)
-        visible = self.add_subsection('Visible')
-        self.give_each_subsection_a_criterion(staff_only, visible)
+        self.add_subsection('Visible, with no criteria')
+        self.give_each_subsection_a_criterion(staff_only)
 
         result = self.get_next_action_for_learner()
 
-        assert result.next_action.subsection_key == visible
+        assert result.reason == NextActionReason.NOTHING_OPENABLE
+        assert result.next_action is None
+        self.mock_get_subsection_submission_states.assert_not_called()
 
     def test_subsection_missing_from_the_course_is_skipped(self):
         missing = self.course.id.make_usage_key('sequential', 'deleted_from_the_course')
-        present = self.add_subsection('Present')
-        self.give_each_subsection_a_criterion(missing, present)
+        self.add_subsection('Present, with no criteria')
+        self.give_each_subsection_a_criterion(missing)
 
         result = self.get_next_action_for_learner()
 
-        assert result.next_action.subsection_key == present
-        assert self.get_keys_passed_to_submission_states() == [present]
+        assert result.reason == NextActionReason.NOTHING_OPENABLE
+        assert result.next_action is None
+        self.mock_get_subsection_submission_states.assert_not_called()
 
     def test_ungradeable_subsection_is_never_checked(self):
         ungradeable = self.add_subsection('Ungradeable', graded=False)
@@ -337,9 +344,9 @@ class GetNextActionTests(NextActionTestBase):
 
         result = self.get_next_action_for_learner()
 
-        assert result.reason == NOTHING_ACTIONABLE
+        assert result.reason == NextActionReason.NOTHING_ACTIONABLE
         assert result.next_action is None
-        assert result.resume_url
+        assert result.resume_url == self.make_expected_courseware_url(ungradeable)
         self.mock_get_subsection_submission_states.assert_not_called()
 
     def test_only_past_due_subsections_is_nothing_actionable(self):
@@ -350,9 +357,9 @@ class GetNextActionTests(NextActionTestBase):
 
         result = self.get_next_action_for_learner()
 
-        assert result.reason == NOTHING_ACTIONABLE
+        assert result.reason == NextActionReason.NOTHING_ACTIONABLE
         assert result.next_action is None
-        assert result.resume_url
+        assert result.resume_url == self.make_expected_courseware_url(past_due)
         self.mock_get_subsection_submission_states.assert_not_called()
 
     def test_subsection_inside_the_grace_period_is_recommended(self):
@@ -438,7 +445,7 @@ class GetNextActionTests(NextActionTestBase):
 
         result = self.get_next_action_for_learner()
 
-        assert result.reason == recommendation.RETRY_AVAILABLE
+        assert result.reason == NextActionReason.RETRY_AVAILABLE
         assert result.next_action.subsection_key == reset
 
     def test_one_status_among_two_criteria_counts(self):
@@ -450,7 +457,7 @@ class GetNextActionTests(NextActionTestBase):
 
         result = self.get_next_action_for_learner()
 
-        assert result.reason == recommendation.RETRY_AVAILABLE
+        assert result.reason == NextActionReason.RETRY_AVAILABLE
         assert result.next_action.subsection_key == reset
 
     @ddt.data('never', 'never_but_include_grade', 'past_due')
@@ -463,7 +470,7 @@ class GetNextActionTests(NextActionTestBase):
 
         result = self.get_next_action_for_learner()
 
-        assert result.reason == recommendation.RETRY_AVAILABLE
+        assert result.reason == NextActionReason.RETRY_AVAILABLE
         assert result.next_action.subsection_key == visible
 
     def test_staff_learner_sees_a_score_that_is_hidden_until_due(self):
@@ -476,19 +483,19 @@ class GetNextActionTests(NextActionTestBase):
 
         result = self.get_next_action_for_learner()
 
-        assert result.reason == recommendation.RETRY_AVAILABLE
+        assert result.reason == NextActionReason.RETRY_AVAILABLE
         assert result.next_action.subsection_key == hidden_until_due
 
     def test_nothing_openable(self):
         unreleased = self.add_subsection('Unreleased', starts_in=DAY)
-        self.add_subsection('Released, with no criteria')
+        released_without_criteria = self.add_subsection('Released, with no criteria')
         self.give_each_subsection_a_criterion(unreleased)
 
         result = self.get_next_action_for_learner()
 
-        assert result.reason == NOTHING_OPENABLE
+        assert result.reason == NextActionReason.NOTHING_OPENABLE
         assert result.next_action is None
-        assert result.resume_url
+        assert result.resume_url == self.make_expected_courseware_url(released_without_criteria)
         self.mock_get_subsection_submission_states.assert_not_called()
 
     def test_past_due_and_hidden_after_due_is_nothing_openable(self):
@@ -497,7 +504,7 @@ class GetNextActionTests(NextActionTestBase):
 
         result = self.get_next_action_for_learner()
 
-        assert result.reason == NOTHING_OPENABLE
+        assert result.reason == NextActionReason.NOTHING_OPENABLE
         assert result.next_action is None
 
     def test_nothing_actionable(self):
@@ -507,9 +514,9 @@ class GetNextActionTests(NextActionTestBase):
 
         result = self.get_next_action_for_learner()
 
-        assert result.reason == NOTHING_ACTIONABLE
+        assert result.reason == NextActionReason.NOTHING_ACTIONABLE
         assert result.next_action is None
-        assert result.resume_url
+        assert result.resume_url == self.make_expected_courseware_url(waiting)
 
     def test_released_and_unreleased_mix_is_nothing_actionable(self):
         unreleased = self.add_subsection('Unreleased', starts_in=DAY)
@@ -519,7 +526,7 @@ class GetNextActionTests(NextActionTestBase):
 
         result = self.get_next_action_for_learner()
 
-        assert result.reason == NOTHING_ACTIONABLE
+        assert result.reason == NextActionReason.NOTHING_ACTIONABLE
 
     def test_course_without_an_outline_is_nothing_openable(self):
         self.add_subsection('A')
@@ -528,7 +535,7 @@ class GetNextActionTests(NextActionTestBase):
 
         result = self.get_next_action_for_learner()
 
-        assert result.reason == NOTHING_OPENABLE
+        assert result.reason == NextActionReason.NOTHING_OPENABLE
         assert result.resume_url == make_learning_mfe_courseware_url(self.course.id)
 
     def test_resume_link_points_at_the_last_completed_block(self):
@@ -540,11 +547,21 @@ class GetNextActionTests(NextActionTestBase):
 
         result = self.get_next_action_for_learner()
 
-        jump_to_path = reverse(
-            'jump_to', kwargs={'course_id': str(self.course.id), 'location': str(last_completed_block)},
-        )
-        assert result.resume_url == self.request.build_absolute_uri(jump_to_path)
+        assert result.resume_url == f'http://edx.org/courses/{self.course.id}/jump_to/{last_completed_block}'
         self.mock_get_key_to_last_completed_block.assert_called_once_with(self.learner, self.course.id)
+
+    def test_everything_demonstrated_does_not_read_the_outline_when_the_learner_has_completion_data(self):
+        self.add_subsection('A')
+        self.set_remaining_criteria()
+        last_completed_block = self.course.id.make_usage_key('vertical', 'last_completed')
+        self.mock_get_key_to_last_completed_block.side_effect = None
+        self.mock_get_key_to_last_completed_block.return_value = last_completed_block
+        mock_outline = self.patch_api('get_user_course_outline_details')
+
+        result = self.get_next_action_for_learner()
+
+        assert result.reason == NextActionReason.ALL_DEMONSTRATED
+        mock_outline.assert_not_called()
 
     def test_resume_link_falls_back_to_the_first_accessible_subsection(self):
         unreleased = self.add_subsection('Unreleased', starts_in=DAY)
@@ -553,7 +570,7 @@ class GetNextActionTests(NextActionTestBase):
 
         result = self.get_next_action_for_learner()
 
-        assert result.reason == NOTHING_OPENABLE
+        assert result.reason == NextActionReason.NOTHING_OPENABLE
         assert result.resume_url == make_learning_mfe_courseware_url(self.course.id, first_accessible)
 
     def test_counts_the_subsections_checked(self):
@@ -621,6 +638,6 @@ class GetNextActionQueryCountTests(NextActionTestBase):
         small_result, small_query_count = self.recommend_and_count_queries(small_course)
         big_result, big_query_count = self.recommend_and_count_queries(big_course)
 
-        assert small_result.reason == recommendation.NOT_STARTED
-        assert big_result.reason == recommendation.NOT_STARTED
+        assert small_result.reason == NextActionReason.NOT_STARTED
+        assert big_result.reason == NextActionReason.NOT_STARTED
         assert big_query_count == small_query_count

@@ -13,8 +13,8 @@ from openedx_learning.models_api import MasteryStatus, RuleType
 
 from common.djangoapps.student.models import CourseEnrollment
 from common.djangoapps.student.tests.factories import UserFactory
-from lms.djangoapps.cbe_learner.api import NOTHING_ACTIONABLE, NextAction, NextActionResult
-from lms.djangoapps.cbe_learner.recommendation import RETRY_AVAILABLE
+from lms.djangoapps.cbe_learner.api import NextAction, NextActionResult
+from lms.djangoapps.cbe_learner.recommendation import NextActionReason
 from lms.djangoapps.course_home_api.tests.utils import BaseCourseHomeTests
 
 GET_NEXT_ACTION_PATH = "lms.djangoapps.cbe_learner.views.get_next_action"
@@ -58,7 +58,7 @@ class NextActionViewTests(NextActionViewTestBase):
         self.mock_get_next_action = patcher.start()
         self.addCleanup(patcher.stop)
         self.mock_get_next_action.return_value = NextActionResult(
-            next_action=None, reason=NOTHING_ACTIONABLE, resume_url=RESUME_URL,
+            next_action=None, reason=NextActionReason.NOTHING_ACTIONABLE, resume_url=RESUME_URL,
         )
 
     def make_criterion(self, subsection_key, criterion_id, status):
@@ -77,18 +77,19 @@ class NextActionViewTests(NextActionViewTestBase):
 
     def make_next_action_result(self):
         """
-        Build a result that recommends a subsection with one criterion that the learner has attempted.
+        Build a result that recommends a subsection with two criteria: one the learner attempted, one with no status.
         """
         subsection_key = self.course.id.make_usage_key("sequential", "poetry_assignment_1")
         subsection_url = SUBSECTION_URL_TEMPLATE.format(course_id=self.course.id, subsection_id=subsection_key)
         criterion = self.make_criterion(subsection_key, 91, MasteryStatus.ATTEMPTED_NOT_DEMONSTRATED)
+        criterion_without_status = self.make_criterion(subsection_key, 92, None)
         next_action = NextAction(
             subsection_key=subsection_key,
             subsection_title="Poetry Assignment 1",
             subsection_url=subsection_url,
-            remaining_criteria=[criterion],
+            remaining_criteria=[criterion, criterion_without_status],
         )
-        return NextActionResult(next_action=next_action, reason=RETRY_AVAILABLE, resume_url=None)
+        return NextActionResult(next_action=next_action, reason=NextActionReason.RETRY_AVAILABLE, resume_url=None)
 
     def assert_asked_about(self, learner):
         """
@@ -125,6 +126,16 @@ class NextActionViewTests(NextActionViewTestBase):
                         "tag_id": 41,
                         "competency_name": "Writing Poetry",
                         "status": "AttemptedNotDemonstrated",
+                        "rule": {
+                            "rule_type": "Grade",
+                            "rule_payload": {"op": "gte", "value": 0.75, "scale": "percent"},
+                        },
+                    },
+                    {
+                        "criterion_id": 92,
+                        "tag_id": 41,
+                        "competency_name": "Writing Poetry",
+                        "status": None,
                         "rule": {
                             "rule_type": "Grade",
                             "rule_payload": {"op": "gte", "value": 0.75, "scale": "percent"},
@@ -180,6 +191,31 @@ class NextActionViewTests(NextActionViewTestBase):
         assert response.json()["detail"] == "The course run key is malformed."
         self.mock_get_next_action.assert_not_called()
 
+    @ddt.data(
+        "/api/cbe_learner/junk/v1/next-action/{course_id}",
+        "/api/cbe_learner/v1/next-action/{course_id}/{learner_id}/extra",
+    )
+    def test_url_with_anything_around_the_pattern_is_not_found(self, url_template):
+        learner = self.make_enrolled_learner()
+        self.switch_to_staff()
+
+        response = self.client.get(url_template.format(course_id=self.course.id, learner_id=learner.id))
+
+        assert response.status_code == 404
+        self.mock_get_next_action.assert_not_called()
+
+    @ddt.data(False, True)
+    def test_course_run_that_does_not_exist(self, caller_is_global_staff):
+        if caller_is_global_staff:
+            self.switch_to_staff()
+        missing_course_url = f"/api/cbe_learner/v1/next-action/{self.course.id.replace(run='no_such_run')}"
+
+        response = self.client.get(missing_course_url)
+
+        assert response.status_code == 404
+        assert response.json() == {"detail": "The course run does not exist."}
+        self.mock_get_next_action.assert_not_called()
+
     @ddt.data(False, True)
     def test_caller_who_is_not_enrolled(self, was_enrolled_before):
         if was_enrolled_before:
@@ -192,11 +228,25 @@ class NextActionViewTests(NextActionViewTestBase):
         assert response.data == "User not enrolled."
         self.mock_get_next_action.assert_not_called()
 
-    def test_learner_naming_another_learner(self):
-        CourseEnrollment.enroll(self.user, self.course.id)
-        other_learner = self.make_enrolled_learner()
+    @ddt.data(
+        # (caller is enrolled, caller is staff, the named user exists)
+        (True, False, True),
+        (True, False, False),
+        (False, False, True),
+        (False, True, False),
+    )
+    @ddt.unpack
+    def test_naming_a_learner_that_the_caller_may_not_see(self, caller_is_enrolled, caller_is_staff, user_exists):
+        if caller_is_enrolled:
+            CourseEnrollment.enroll(self.user, self.course.id)
+        if caller_is_staff:
+            self.switch_to_staff()
+        if user_exists:
+            named_user_id = self.make_enrolled_learner().id
+        else:
+            named_user_id = MISSING_USER_ID
 
-        response = self.client.get(self.build_url(other_learner.id))
+        response = self.client.get(self.build_url(named_user_id))
 
         self.assert_refused_as_not_found(response)
 
@@ -211,45 +261,17 @@ class NextActionViewTests(NextActionViewTestBase):
         assert second_response.status_code == 404
         assert first_response.json() == second_response.json()
 
-    def test_learner_naming_a_missing_user(self):
-        CourseEnrollment.enroll(self.user, self.course.id)
-
-        response = self.client.get(self.build_url(MISSING_USER_ID))
-
-        self.assert_refused_as_not_found(response)
-
-    def test_unenrolled_caller_naming_a_learner(self):
+    @ddt.data(True, False)
+    def test_staff_naming_a_learner(self, learner_is_enrolled):
         learner = self.make_enrolled_learner()
-
-        response = self.client.get(self.build_url(learner.id))
-
-        self.assert_refused_as_not_found(response)
-
-    def test_staff_naming_a_missing_user(self):
-        self.switch_to_staff()
-
-        response = self.client.get(self.build_url(MISSING_USER_ID))
-
-        self.assert_refused_as_not_found(response)
-
-    def test_staff_naming_a_learner(self):
-        learner = self.make_enrolled_learner()
+        if not learner_is_enrolled:
+            CourseEnrollment.unenroll(learner, self.course.id)
         self.switch_to_staff()
 
         response = self.client.get(self.build_url(learner.id))
 
         assert response.status_code == 200
         self.assert_asked_about(learner)
-
-    def test_staff_naming_an_unenrolled_learner(self):
-        unenrolled_learner = self.make_enrolled_learner()
-        CourseEnrollment.unenroll(unenrolled_learner, self.course.id)
-        self.switch_to_staff()
-
-        response = self.client.get(self.build_url(unenrolled_learner.id))
-
-        assert response.status_code == 200
-        self.assert_asked_about(unenrolled_learner)
 
     def test_staff_masquerading_as_a_learner(self):
         learner = self.make_enrolled_learner()
@@ -275,18 +297,12 @@ class NextActionViewTests(NextActionViewTestBase):
         self.switch_to_staff()
         self.update_masquerade(username=learner.username)
 
-        response_while_enrolled = self.client.get(self.build_url())
-
-        assert response_while_enrolled.status_code == 200
-        self.assert_asked_about(learner)
-
         # The platform drops a masquerade as a learner who has since left the course, so the staff user is asked about.
-        self.mock_get_next_action.reset_mock()
         CourseEnrollment.unenroll(learner, self.course.id)
 
-        response_after_unenrolling = self.client.get(self.build_url())
+        response = self.client.get(self.build_url())
 
-        assert response_after_unenrolling.status_code == 200
+        assert response.status_code == 200
         self.assert_asked_about(self.staff_user)
 
     def test_staff_without_an_enrollment(self):
