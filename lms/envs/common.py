@@ -1871,6 +1871,9 @@ INSTALLED_APPS = [
     # Course home api
     'lms.djangoapps.course_home_api',
 
+    # CBE learner API
+    'lms.djangoapps.cbe_learner',
+
     # User tours
     'lms.djangoapps.user_tours',
 
